@@ -46,6 +46,12 @@ FOUND_DISK_FULL=0
 FOUND_OOM=0
 FOUND_CONFIG_OR_TLS=0
 CONFIG_ERROR_DETAIL=""
+FOUND_TLS_EXPIRED=0
+TLS_EXPIRED_DETAIL=""
+TLS_SECRETS_FOUND=()
+EXPIRED_TLS_SECRETS=()
+TLS_PRIMARY_STALE=0
+TLS_CERT_MANAGER_MANAGED=0
 FOUND_SLEEP_FOREVER=0
 FOUND_FULL_CRASH=0
 FOUND_PARTIAL_SST=0
@@ -592,6 +598,12 @@ phase4_galera_audit() {
         FOUND_CONFIG_OR_TLS=1
         CONFIG_ERROR_DETAIL="$cfg_match"
       fi
+      local tls_match=""
+      tls_match=$(printf "%s\n" "$combined_log" | grep -iE 'certificate has expired|certificate verify failed|X509_V_ERR_CERT_HAS_EXPIRED' | tail -n 1 || true)
+      if [ -n "$tls_match" ]; then
+        FOUND_TLS_EXPIRED=1
+        TLS_EXPIRED_DETAIL="$tls_match"
+      fi
     fi
 
     POD_UUIDS[$idx]="${uuid:-unknown}"
@@ -630,6 +642,148 @@ phase4_galera_audit() {
 
     idx=$((idx + 1))
   done
+
+  # Phase 4b: Audit Galera/MySQL TLS Secrets, cert-manager status & live pod certs
+  audit_tls_certs
+}
+
+# --- Portable Base64 Decode (Linux/WSL -d, macOS -D fallback) -----------------
+b64_decode() {
+  base64 -d 2>/dev/null || base64 -D 2>/dev/null
+}
+
+# --- Phase 4b: TLS Certificate & Secret Expiration Audit ----------------------
+audit_tls_certs() {
+  log_step "TLS / Galera Certificate Audit (Secrets, cert-manager & Live Pods):"
+
+  # Reset arrays in case audit is re-run during escalation
+  TLS_SECRETS_FOUND=()
+  EXPIRED_TLS_SECRETS=()
+
+  # 1. Discover exact TLS secret names from CR, pod volumes, and Percona defaults
+  local candidates=()
+  local cr_json
+  cr_json=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pxc "$CLUSTER" -o json 2>/dev/null || echo '{}')
+  local s_int s_ext
+  s_int=$(printf "%s" "$cr_json" | jq -r '.spec.pxc.sslInternalSecretName // .spec.sslInternalSecretName // ""')
+  s_ext=$(printf "%s" "$cr_json" | jq -r '.spec.pxc.sslSecretName // .spec.sslSecretName // ""')
+  [ -n "$s_int" ] && candidates+=("$s_int")
+  [ -n "$s_ext" ] && candidates+=("$s_ext")
+
+  # Inspect actual pod spec volumes mounted at /etc/mysql/ssl-internal or /etc/mysql/ssl
+  if [ "${#ALL_PXC_PODS[@]}" -gt 0 ]; then
+    local vol_secrets
+    vol_secrets=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pod "${ALL_PXC_PODS[0]}" -o json 2>/dev/null | \
+      jq -r '.spec.volumes[]? | select(.secret.secretName != null) | select(.name | test("ssl|tls|cert"; "i")) | .secret.secretName' 2>/dev/null || true)
+    local vs
+    while IFS= read -r vs; do
+      [ -n "$vs" ] && candidates+=("$vs")
+    done <<< "$vol_secrets"
+  fi
+
+  candidates+=("${CLUSTER}-ssl-internal" "${CLUSTER}-ssl" "${CLUSTER}-ca-cert")
+
+  # Also scan any Secret in namespace matching cluster name + ssl/tls/cert (catches custom names like db-internal-tls)
+  local ns_tls_secrets
+  ns_tls_secrets=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get secrets -o json 2>/dev/null | \
+    jq -r --arg c "$CLUSTER" '.items[] | .metadata.name | select(contains($c) and test("ssl|tls|cert"; "i"))' 2>/dev/null || true)
+  local nts
+  while IFS= read -r nts; do
+    [ -n "$nts" ] && candidates+=("$nts")
+  done <<< "$ns_tls_secrets"
+
+  # Deduplicate candidates
+  local unique_secrets=()
+  local c u seen
+  for c in "${candidates[@]+"${candidates[@]}"}"; do
+    [ -z "$c" ] && continue
+    seen=0
+    for u in "${unique_secrets[@]+"${unique_secrets[@]}"}"; do
+      [ "$u" = "$c" ] && seen=1 && break
+    done
+    [ "$seen" -eq 0 ] && unique_secrets+=("$c")
+  done
+
+  # 2. Check cert-manager Certificate objects in namespace (if CRD installed)
+  local cm_certs
+  cm_certs=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get certificate -o json 2>/dev/null || echo '{"items":[]}')
+  local cm_matches
+  cm_matches=$(printf "%s" "$cm_certs" | jq -r --arg c "$CLUSTER" '.items[] | select((.metadata.name | contains($c)) or ((.spec.secretName // "") | contains($c))) | "\(.metadata.name) (secret=\(.spec.secretName), ready=\([.status.conditions[]? | select(.type=="Ready") | .status] | .[0] // "?"))"' 2>/dev/null || true)
+  if [ -n "$cm_matches" ]; then
+    TLS_CERT_MANAGER_MANAGED=1
+    log_info "cert-manager Certificate resource(s) found in namespace '$NAMESPACE':"
+    printf "%s\n" "$cm_matches" | sed 's/^/    /'
+  else
+    log_info "No cert-manager Certificate resource found for '$CLUSTER' in namespace '$NAMESPACE' (certs are Operator-generated self-signed Secrets — they do NOT auto-renew)."
+  fi
+
+  # 3. Inspect each existing Kubernetes TLS Secret with openssl
+  local have_openssl=0
+  command -v openssl >/dev/null 2>&1 && have_openssl=1
+
+  local sec
+  for sec in "${unique_secrets[@]+"${unique_secrets[@]}"}"; do
+    local sec_json
+    if ! sec_json=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get secret "$sec" -o json 2>/dev/null); then
+      continue
+    fi
+    TLS_SECRETS_FOUND+=("$sec")
+    if [ "$have_openssl" -eq 0 ]; then
+      printf "  Secret %-32s exists (install openssl to inspect expiration dates)\n" "$sec"
+      continue
+    fi
+
+    local sec_expired=0
+    local key
+    for key in tls.crt ca.crt; do
+      local b64
+      b64=$(printf "%s" "$sec_json" | jq -r --arg k "$key" '.data[$k] // ""')
+      [ -z "$b64" ] && continue
+      local pem enddate status_str
+      pem=$(printf "%s" "$b64" | b64_decode || true)
+      enddate=$(printf "%s" "$pem" | openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || echo "unparseable")
+      if printf "%s" "$pem" | openssl x509 -noout -checkend 0 >/dev/null 2>&1; then
+        status_str="${C_GREEN}VALID${C_RESET}"
+      else
+        status_str="${C_RED}EXPIRED${C_RESET}"
+        sec_expired=1
+        FOUND_TLS_EXPIRED=1
+        [ -z "$TLS_EXPIRED_DETAIL" ] && TLS_EXPIRED_DETAIL="Secret ${sec}[${key}] expired on ${enddate}"
+      fi
+      printf "  Secret %-28s [%-7s] %b (notAfter: %s)\n" "$sec" "$key" "$status_str" "$enddate"
+    done
+
+    if [ "$sec_expired" -eq 1 ]; then
+      EXPIRED_TLS_SECRETS+=("$sec")
+    fi
+  done
+
+  if [ "${#TLS_SECRETS_FOUND[@]}" -eq 0 ]; then
+    log_warn "No TLS secrets (${CLUSTER}-ssl-internal / ${CLUSTER}-ssl) found in namespace '$NAMESPACE'."
+  fi
+
+  # 4. Compare live cert cached in memory on Ready Primary pod(s) vs Secret
+  local rpod
+  for rpod in "${READY_PXC_PODS[@]+"${READY_PXC_PODS[@]}"}"; do
+    local live_end=""
+    live_end=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" exec --request-timeout=8s "$rpod" -c pxc -- sh -c \
+      'openssl x509 -in /etc/mysql/ssl-internal/tls.crt -noout -enddate 2>/dev/null | sed "s/^notAfter=//"' 2>/dev/null || true)
+    local live_mem_end=""
+    live_mem_end=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" exec --request-timeout=8s "$rpod" -c pxc -- sh -c \
+      'PW=""; [ -r /etc/mysql/mysql-users-secret/root ] && PW=$(cat /etc/mysql/mysql-users-secret/root); if [ -n "$PW" ]; then mysql --connect-timeout=3 -uroot -p"$PW" -Nse "SHOW STATUS LIKE '\''Ssl_server_not_after'\'';" 2>/dev/null | awk "{for(i=2;i<=NF;i++) printf \"%s \", \$i}"; fi' 2>/dev/null || true)
+    if [ -n "$live_end" ] || [ -n "$live_mem_end" ]; then
+      printf "  Primary %-27s mounted_ssl_internal=[%s] mysqld_in_memory=[%s]\n" "$rpod" "${live_end:-unknown}" "${live_mem_end:-unknown}"
+    fi
+    if [ -n "$live_mem_end" ] && [ -n "$live_end" ] && ! printf "%s" "$live_mem_end" | grep -qiF "$(printf "%s" "$live_end" | awk '{print $1,$2,$4}')"; then
+      TLS_PRIMARY_STALE=1
+      log_warn "Primary $rpod has an older TLS cert cached in memory than the mounted Secret — requires graceful pause/restart to reload!"
+    fi
+  done
+
+  if [ "$FOUND_TLS_EXPIRED" -eq 1 ] && [ "${#EXPIRED_TLS_SECRETS[@]}" -eq 0 ]; then
+    TLS_PRIMARY_STALE=1
+    log_warn "Crashing pod logged expired certificate, while Kubernetes Secrets look valid — running Primary pod is likely holding an OLD expired cert in memory!"
+  fi
 }
 
 # --- Phase 5: Root-Cause Classification & Summary -----------------------------
@@ -664,9 +818,13 @@ phase5_classify() {
     any_issue=1
     log_err "[CAUSE: OOM_KILLED] Container terminated with OOMKilled / exit code 137."
   fi
+  if [ "$FOUND_TLS_EXPIRED" -eq 1 ]; then
+    any_issue=1
+    log_err "[CAUSE: TLS_CERT_EXPIRED] Galera/MySQL TLS certificate expired or Primary is serving an expired cert in memory (${TLS_EXPIRED_DETAIL:-check TLS audit above})."
+  fi
   if [ "$FOUND_CONFIG_OR_TLS" -eq 1 ]; then
     any_issue=1
-    log_err "[CAUSE: CONFIG_OR_TLS_ERROR] Config/plugin/TLS/secret error detected in pod logs or events."
+    log_err "[CAUSE: CONFIG_ERROR] Fatal mysqld config/plugin error detected (${CONFIG_ERROR_DETAIL:-check pod logs})."
   fi
   if [ "$FOUND_SLEEP_FOREVER" -eq 1 ]; then
     any_issue=1
@@ -837,6 +995,107 @@ heal_probe_timeout() {
     "${KUBECTL[@]}" patch pxc "$CLUSTER" --type merge -p '{"spec":{"pxc":{"livenessProbes":{"initialDelaySeconds":300,"periodSeconds":15,"failureThreshold":10}}}}'
 }
 
+heal_expired_tls() {
+  log_step "Automated Zero-Data-Loss TLS Certificate Renewal & Clean Cluster Reload"
+
+  # 1. Back up existing TLS Secrets locally before rotating
+  local backup_dir="${REPORT_DIR:-/tmp/pxc-tls-backup-${CLUSTER}-$(date +%s)}"
+  mkdir -p "$backup_dir"
+  local sec
+  for sec in "${TLS_SECRETS_FOUND[@]+"${TLS_SECRETS_FOUND[@]}"}"; do
+    run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get secret "$sec" -o yaml > "${backup_dir}/${sec}.yaml" 2>/dev/null || true
+  done
+  log_ok "Backed up existing TLS Secret YAML(s) to: $backup_dir"
+
+  # 2. Gracefully pause PerconaXtraDBCluster CR (Primary flushes InnoDB & writes clean safe_to_bootstrap=1)
+  if ! run_mutation \
+    "Gracefully pause PerconaXtraDBCluster/$CLUSTER (spec.pause=true)" \
+    "Cleanly shuts down running PXC node(s) (flushing InnoDB & recording safe_to_bootstrap=1) so all nodes reload the fresh TLS cert together with zero data loss." \
+    "${KUBECTL[@]}" patch pxc "$CLUSTER" --type merge -p '{"spec":{"pause":true}}'; then
+    return 1
+  fi
+
+  log_info "Waiting up to 180s for PXC pods to shut down gracefully..."
+  local waited=0
+  while [ "$waited" -lt 180 ]; do
+    local rem
+    rem=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pods -l "app.kubernetes.io/instance=${CLUSTER},app.kubernetes.io/component=pxc" -o json 2>/dev/null | jq '.items | length' 2>/dev/null || echo 0)
+    if [ "$rem" -eq 0 ]; then
+      log_ok "All PXC pods stopped gracefully (${waited}s)."
+      break
+    fi
+    printf "  [PAUSE %3ds/180s] %s PXC pod(s) still shutting down gracefully...\n" "$waited" "$rem"
+    sleep 5
+    waited=$((waited + 5))
+  done
+
+  # 3. Rotate expired TLS Secret(s) so Percona Operator (or cert-manager) issues fresh valid certs
+  local to_delete=()
+  if [ "${#EXPIRED_TLS_SECRETS[@]}" -gt 0 ]; then
+    to_delete=("${EXPIRED_TLS_SECRETS[@]}")
+  elif [ "$TLS_PRIMARY_STALE" -eq 0 ] && [ "${#TLS_SECRETS_FOUND[@]}" -gt 0 ]; then
+    to_delete=("${TLS_SECRETS_FOUND[@]}")
+  fi
+
+  if [ "${#to_delete[@]}" -gt 0 ]; then
+    run_mutation \
+      "Delete expired TLS Secret(s): ${to_delete[*]}" \
+      "Triggers Percona Operator (or cert-manager) to regenerate fresh valid TLS certificates on unpause (backups saved in $backup_dir)." \
+      "${KUBECTL[@]}" delete secret "${to_delete[@]}" --ignore-not-found || return 1
+  else
+    log_info "Kubernetes TLS Secrets are already valid — skipping Secret deletion (graceful pause/unpause reloads the valid cert on the Primary)."
+  fi
+
+  # 4. Unpause cluster so Operator regenerates secrets & boots all nodes with identical fresh certs
+  if ! run_mutation \
+    "Unpause PerconaXtraDBCluster/$CLUSTER (spec.pause=false)" \
+    "Operator regenerates any deleted TLS Secrets and brings up all PXC & HAProxy pods cleanly with the new valid certificates." \
+    "${KUBECTL[@]}" patch pxc "$CLUSTER" --type merge -p '{"spec":{"pause":false}}'; then
+    return 1
+  fi
+
+  # 5. Wait for fresh TLS Secret regeneration and verify new cert expiration
+  if [ "${#to_delete[@]}" -gt 0 ]; then
+    log_info "Waiting up to 60s for Operator/cert-manager to recreate ${to_delete[0]}..."
+    local sw=0
+    while [ "$sw" -lt 60 ]; do
+      if run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get secret "${to_delete[0]}" >/dev/null 2>&1; then
+        log_ok "Recreated TLS Secret '${to_delete[0]}'!"
+        if command -v openssl >/dev/null 2>&1; then
+          local new_end
+          new_end=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get secret "${to_delete[0]}" -o jsonpath='{.data.tls\.crt}' 2>/dev/null | b64_decode | openssl x509 -noout -enddate 2>/dev/null || true)
+          [ -n "$new_end" ] && log_ok "New certificate validity (${to_delete[0]}): $new_end"
+        fi
+        break
+      fi
+      sleep 3
+      sw=$((sw + 3))
+    done
+  fi
+
+  # 6. Monitor all PXC pods (0..PXC_SIZE-1) as they boot with the fresh TLS certs
+  local idx=0
+  while [ "$idx" -lt "$PXC_SIZE" ]; do
+    local p="${CLUSTER}-pxc-${idx}"
+    local role="joiner"
+    [ "$idx" -eq 0 ] && role="bootstrap"
+    log_info "Waiting for $p to come up with fresh TLS certificate..."
+    local cw=0
+    while [ "$cw" -lt 90 ]; do
+      if run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pod "$p" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 3
+      cw=$((cw + 3))
+    done
+    wait_and_heal_pod "$p" 360 "$role" 1 || return 1
+    READY_PXC_PODS+=("$p")
+    idx=$((idx + 1))
+  done
+
+  return 0
+}
+
 heal_config_error() {
   local detail="$1"
   local cr_json cur_cfg new_cfg
@@ -993,6 +1252,18 @@ diagnose_and_escalate_pod() {
     log_err "[BLOCKER: PROBE_TIMEOUT] Kubelet is killing $pod before InnoDB/SST recovery completes."
     if [ "$attempt" -lt 2 ] && heal_probe_timeout; then
       wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
+      return $?
+    fi
+    return 1
+  fi
+
+  # --- Case E0: Expired Galera/MySQL TLS Certificate detected during wait ---
+  if printf "%s" "$combined_log" | grep -qiE 'certificate has expired|certificate verify failed|X509_V_ERR_CERT_HAS_EXPIRED'; then
+    log_err "[BLOCKER: TLS_CERT_EXPIRED] $pod failed TLS verification (expired cert in Secret or cached on Primary)."
+    FOUND_TLS_EXPIRED=1
+    audit_tls_certs
+    if [ "$attempt" -lt 2 ]; then
+      heal_expired_tls
       return $?
     fi
     return 1
@@ -1267,6 +1538,22 @@ phase6_remediate() {
       wait_and_heal_pod "$opod" 360 joiner 1 || return 1
     done
     return 0
+  fi
+
+  if [ "$FOUND_TLS_EXPIRED" -eq 1 ]; then
+    log_warn "Expired Galera/MySQL TLS certificate detected (${TLS_EXPIRED_DETAIL:-see TLS audit above}) — rotating expired TLS Secret(s) and reloading cluster cleanly..."
+    if heal_expired_tls; then
+      if [ "$REMEDIATE" -eq 1 ]; then
+        log_section "Final Post-Recovery Verification"
+        "${KUBECTL[@]}" get pxc "$CLUSTER"
+        "${KUBECTL[@]}" get pods -l "app.kubernetes.io/instance=${CLUSTER}"
+        if [ "$HAPROXY_ENABLED" = "true" ]; then
+          "${KUBECTL[@]}" get endpoints "${CLUSTER}-haproxy" "${CLUSTER}-haproxy-replicas" 2>/dev/null || true
+        fi
+      fi
+      return 0
+    fi
+    return 1
   fi
 
   if [ "$FOUND_CONFIG_OR_TLS" -eq 1 ]; then
