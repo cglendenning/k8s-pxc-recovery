@@ -19,8 +19,10 @@ NAMESPACE=""
 CLUSTER=""
 KUBE_CONTEXT=""
 REMEDIATE=0
+AUTO_APPROVE=0
 REPORT_DIR=""
 USE_COLOR=1
+MAX_SST_WAIT_SECS="${MAX_SST_WAIT_SECS:-1800}"
 
 # Runtime state populated during diagnosis
 KUBECTL=(kubectl)
@@ -99,6 +101,7 @@ Options:
   -c, --cluster <name>     PerconaXtraDBCluster CR name (auto-detected if only one exists in namespace)
   --context <ctx>          kubectl context to use
   --remediate              Enable interactive remediation mode (asks y/N before EVERY mutating step)
+  --auto, -y, --yes        Autonomous self-healing mode (implies --remediate; executes safe zero-data-loss fixes without prompting)
   --report-dir <dir>       Save full diagnostic bundle (CR, pods, events, logs, grastate) to directory
   --no-color               Disable ANSI colors
   -h, --help               Show this help message
@@ -112,6 +115,9 @@ Examples:
 
   # Interactive, gated zero-data-loss recovery (prompts [y/N] before each action)
   ./pxc-recover.sh -n prod-db -c pxc-cluster --remediate
+
+  # Autonomous self-healing recovery (executes all safe zero-data-loss steps automatically)
+  ./pxc-recover.sh -n prod-db -c pxc-cluster --auto
 EOF
 }
 
@@ -123,6 +129,7 @@ parse_args() {
       -c|--cluster)     CLUSTER="${2:-}"; shift 2 ;;
       --context)        KUBE_CONTEXT="${2:-}"; shift 2 ;;
       --remediate)      REMEDIATE=1; shift ;;
+      --auto|-y|--yes)  REMEDIATE=1; AUTO_APPROVE=1; shift ;;
       --report-dir)     REPORT_DIR="${2:-}"; shift 2 ;;
       --no-color)       USE_COLOR=0; shift ;;
       -h|--help)        usage; exit 0 ;;
@@ -156,9 +163,16 @@ run_mutation() {
   printf "\n"
 
   if [ "$REMEDIATE" -ne 1 ]; then
-    printf "%b(Read-only mode: skipped. Re-run with --remediate to execute interactively.)%b\n" "${C_DIM}" "${C_RESET}"
+    printf "%b(Read-only mode: skipped. Re-run with --remediate or --auto to execute.)%b\n" "${C_DIM}" "${C_RESET}"
     printf "%b------------------------------------------------------------------------------%b\n" "${C_YELLOW}" "${C_RESET}"
     return 1
+  fi
+
+  if [ "$AUTO_APPROVE" -eq 1 ]; then
+    printf "%b[AUTO] Executing safe zero-data-loss step automatically...%b\n" "${C_GREEN}" "${C_RESET}"
+    printf "%b------------------------------------------------------------------------------%b\n" "${C_YELLOW}" "${C_RESET}"
+    "$@"
+    return $?
   fi
 
   local reply=""
@@ -285,10 +299,12 @@ phase1_preflight() {
   fi
   KUBECTL+=(-n "$NAMESPACE")
 
-  if [ "$REMEDIATE" -eq 1 ]; then
+  if [ "$AUTO_APPROVE" -eq 1 ]; then
+    log_warn "Mode: AUTONOMOUS SELF-HEAL (--auto: executes safe zero-data-loss fixes automatically)"
+  elif [ "$REMEDIATE" -eq 1 ]; then
     log_warn "Mode: REMEDIATE (interactive [y/N] confirmation required before EVERY change)"
   else
-    log_ok "Mode: DIAGNOSE-ONLY (100% read-only; pass --remediate to enable gated fixes)"
+    log_ok "Mode: DIAGNOSE-ONLY (100% read-only; pass --remediate or --auto to fix)"
   fi
   log_info "Namespace: $NAMESPACE"
 
@@ -691,6 +707,72 @@ verify_healthy_primary() {
   return 1
 }
 
+# --- Automated Self-Healing Helpers (OOM / Disk Expansion / Probe Timeout) ----
+heal_oom_killed() {
+  local cr_json cur_lim new_lim
+  cr_json=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pxc "$CLUSTER" -o json 2>/dev/null || echo '{}')
+  cur_lim=$(printf "%s" "$cr_json" | jq -r '.spec.pxc.resources.limits.memory // ""')
+  if printf "%s" "$cur_lim" | grep -qE '^[0-9]+Gi$'; then
+    local gb="${cur_lim%Gi}"
+    local add=$(( gb / 2 ))
+    [ "$add" -lt 2 ] && add=2
+    new_lim="$((gb + add))Gi"
+  elif printf "%s" "$cur_lim" | grep -qE '^[0-9]+Mi$'; then
+    local mb="${cur_lim%Mi}"
+    local add=$(( mb / 2 ))
+    [ "$add" -lt 1024 ] && add=1024
+    new_lim="$((mb + add))Mi"
+  else
+    new_lim="4Gi"
+  fi
+  log_warn "Bumping PXC memory limit on PerconaXtraDBCluster/$CLUSTER: ${cur_lim:-unset} -> ${new_lim}"
+  run_mutation \
+    "Increase PXC memory limit (${cur_lim:-unset} -> ${new_lim}) on PerconaXtraDBCluster/$CLUSTER" \
+    "Resolves OOMKilled (exit 137) by raising spec.pxc.resources.limits.memory; Operator will roll pods safely." \
+    "${KUBECTL[@]}" patch pxc "$CLUSTER" --type merge -p "{\"spec\":{\"pxc\":{\"resources\":{\"limits\":{\"memory\":\"${new_lim}\"}}}}}"
+}
+
+heal_disk_full() {
+  local pvcs_json
+  pvcs_json=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pvc -l "app.kubernetes.io/instance=${CLUSTER}" -o json 2>/dev/null || echo '{"items":[]}')
+  local pvc_entries
+  pvc_entries=$(printf "%s" "$pvcs_json" | jq -r '.items[] | [.metadata.name, (.spec.storageClassName // ""), (.status.capacity.storage // .spec.resources.requests.storage // "")] | @tsv')
+  local expanded_any=0
+  while IFS=$'\t' read -r pvc sc cap; do
+    [ -z "$pvc" ] && continue
+    local allow="true"
+    if [ -n "$sc" ]; then
+      allow=$(run_with_timeout "$EXEC_TIMEOUT_SECS" kubectl ${KUBE_CONTEXT:+--context "$KUBE_CONTEXT"} get sc "$sc" -o jsonpath='{.allowVolumeExpansion}' 2>/dev/null || echo "false")
+    fi
+    if [ "$allow" != "true" ]; then
+      log_err "PVC $pvc uses StorageClass '${sc:-default}' which does NOT have allowVolumeExpansion=true — cannot auto-expand."
+      continue
+    fi
+    if printf "%s" "$cap" | grep -qE '^[0-9]+Gi$'; then
+      local gb="${cap%Gi}"
+      local add=$(( gb / 4 ))
+      [ "$add" -lt 10 ] && add=10
+      local new_cap="$((gb + add))Gi"
+      if run_mutation \
+        "Expand PVC $pvc (${cap} -> ${new_cap})" \
+        "Online volume expansion via StorageClass '$sc' (zero data loss; frees /var/lib/mysql space)." \
+        "${KUBECTL[@]}" patch pvc "$pvc" --type merge -p "{\"spec\":{\"resources\":{\"requests\":{\"storage\":\"${new_cap}\"}}}}"; then
+        expanded_any=1
+      fi
+    else
+      log_warn "PVC $pvc capacity '$cap' is not in Gi units; skipping automatic resize."
+    fi
+  done <<< "$pvc_entries"
+  [ "$expanded_any" -eq 1 ] && return 0 || return 1
+}
+
+heal_probe_timeout() {
+  run_mutation \
+    "Relax PXC liveness/readiness probe thresholds on PerconaXtraDBCluster/$CLUSTER" \
+    "Raises livenessProbes.initialDelaySeconds=300 and failureThreshold=10 so kubelet stops killing pods mid-SST/InnoDB recovery." \
+    "${KUBECTL[@]}" patch pxc "$CLUSTER" --type merge -p '{"spec":{"pxc":{"livenessProbes":{"initialDelaySeconds":300,"periodSeconds":15,"failureThreshold":10}}}}'
+}
+
 # --- Helper: Automatic Deep Diagnosis & Adaptive Escalation for Stuck Pod -----
 diagnose_and_escalate_pod() {
   local pod="$1"
@@ -751,7 +833,10 @@ ${cur_log}"
   # --- Case A: OOMKilled ---
   if [ "$last_reason" = "OOMKilled" ] || [ "$last_exit" = "137" ] || printf "%s" "$pod_events" | grep -qi 'OOMKill'; then
     log_err "[BLOCKER: OOM_KILLED] $pod was OOMKilled (exit 137) during startup/recovery."
-    log_info "Action required: increase spec.pxc.resources.limits.memory (keep innodb_buffer_pool_size <= 65% of limit) in PerconaXtraDBCluster/$CLUSTER."
+    if [ "$attempt" -lt 2 ] && heal_oom_killed; then
+      wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
+      return $?
+    fi
     return 1
   fi
 
@@ -759,7 +844,15 @@ ${cur_log}"
   local num_pct
   num_pct=$(printf "%s" "$disk_pct" | tr -dc '0-9')
   if ([ -n "$num_pct" ] && [ "$num_pct" -ge 95 ]) || printf "%s" "$combined_log" | grep -qiE 'No space left on device|ENOSPC'; then
-    log_err "[BLOCKER: DISK_FULL] /var/lib/mysql on $pod is full ($disk_pct). Expand the PVC before retrying."
+    log_err "[BLOCKER: DISK_FULL] /var/lib/mysql on $pod is full ($disk_pct)."
+    if [ "$attempt" -lt 2 ] && heal_disk_full; then
+      sleep 10
+      run_mutation \
+        "Restart $pod after PVC expansion" \
+        "Recreates pod/$pod so InnoDB mounts the expanded filesystem cleanly." \
+        "${KUBECTL[@]}" delete pod "$pod" && wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
+      return $?
+    fi
     return 1
   fi
 
@@ -773,7 +866,10 @@ ${cur_log}"
   # --- Case D: Startup/Liveness Probe Killing Slow Recovery ---
   if printf "%s" "$pod_events" | grep -qiE 'Startup probe failed|Liveness probe failed|Killing container'; then
     log_err "[BLOCKER: PROBE_TIMEOUT] Kubelet is killing $pod before InnoDB/SST recovery completes."
-    log_info "Action required: increase spec.pxc.livenessProbes.initialDelaySeconds / failureThreshold (or startupProbe) in PerconaXtraDBCluster/$CLUSTER."
+    if [ "$attempt" -lt 2 ] && heal_probe_timeout; then
+      wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
+      return $?
+    fi
     return 1
   fi
 
@@ -855,12 +951,18 @@ ${cur_log}"
         # Level 2 Escalation (only if L1 failed and logs show local InnoDB/SST corruption on this joiner)
         if [ "$REMEDIATE" -eq 1 ] && printf "%s" "$combined_log" | grep -qiE 'WSREP_SST.*failed|InnoDB.*corrupt|Data directory is not empty|Inconsistent|Failed to apply write set|xtrabackup'; then
           if donor=$(verify_healthy_primary "$pod"); then
-            log_warn "Escalation L2 Available: Joiner $pod still fails to rejoin; authoritative data is confirmed live on Primary $donor."
-            printf "${C_BOLD}${C_YELLOW}To force a completely clean datadir resync on joiner %s ONLY (Primary %s stays untouched), type '%s' to confirm (or Enter to skip): ${C_RESET}" "$pod" "$donor" "$pod"
-            local typed=""
-            read -r typed || typed=""
-            if [ "$typed" = "$pod" ]; then
-              log_info "Cleaning joiner datadir on $pod (Primary $donor verified healthy) and triggering fresh SST..."
+            log_warn "Escalation L2: Joiner $pod still fails after L1; authoritative data is live-verified on Primary $donor."
+            local proceed_l2=0
+            if [ "$AUTO_APPROVE" -eq 1 ]; then
+              log_info "[AUTO] Executing L2 joiner-only clean datadir resync on $pod (Primary $donor untouched)..."
+              proceed_l2=1
+            else
+              printf "${C_BOLD}${C_YELLOW}To force a completely clean datadir resync on joiner %s ONLY (Primary %s stays untouched), type '%s' to confirm (or Enter to skip): ${C_RESET}" "$pod" "$donor" "$pod"
+              local typed=""
+              read -r typed || typed=""
+              [ "$typed" = "$pod" ] && proceed_l2=1
+            fi
+            if [ "$proceed_l2" -eq 1 ]; then
               "${KUBECTL[@]}" exec "$pod" -c "$ctn" -- sh -c 'find /var/lib/mysql -mindepth 1 -maxdepth 1 ! -name "lost+found" -exec rm -rf {} +'
               "${KUBECTL[@]}" delete pod "$pod"
               wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
@@ -943,7 +1045,10 @@ wait_and_heal_pod() {
     if [ "$elapsed" -ge "$max_wait" ]; then
       if [ "$sst_active" -eq 1 ] && [ "$restarts" -eq 0 ] && [ "$phase" = "Running" ]; then
         log_warn "pod/$pod is still actively running SST/InnoDB recovery after ${max_wait}s (do NOT interrupt!)."
-        if [ "$REMEDIATE" -eq 1 ]; then
+        if [ "$AUTO_APPROVE" -eq 1 ] && [ "$max_wait" -lt "$MAX_SST_WAIT_SECS" ]; then
+          max_wait=$((max_wait + 300))
+          log_info "[AUTO] Extending wait window to ${max_wait}s while active SST/recovery completes..."
+        elif [ "$REMEDIATE" -eq 1 ] && [ "$AUTO_APPROVE" -eq 0 ]; then
           printf "${C_BOLD}Extend wait for %s by another 300s while SST finishes? [Y/n]: ${C_RESET}" "$pod"
           local ext=""
           read -r ext || ext="n"
@@ -995,37 +1100,39 @@ find_best_bootstrap_idx() {
 phase6_remediate() {
   log_section "Phase 6: Methodical Recovery Plan (Zero-Data-Loss)"
 
-  # 1. Hard stops where restarting pods would NOT fix root cause (or risk corruption)
+  # 1. Automated resource/storage/config remediation before pod restarts
   if [ "$FOUND_DISK_FULL" -eq 1 ]; then
-    log_err "HALTING AUTO-RECOVERY: PVC disk exhaustion detected."
-    cat <<EOF
-  Safe manual steps required BEFORE restarting PXC pods:
-    1. Expand PVC storage in PerconaXtraDBCluster/$CLUSTER (spec.pxc.volumeSpec.persistentVolumeClaim.resources.requests.storage)
-       or directly patch the bound PVC if your StorageClass supports allowVolumeExpansion: true.
-    2. Never delete InnoDB ibdata/redo files! Only reclaim space by expanding the PVC (or purging old binlogs via MySQL once up).
-    3. Re-run: $0 -n $NAMESPACE -c $CLUSTER
-EOF
-    return 0
+    log_warn "PVC disk exhaustion detected — attempting online PVC expansion..."
+    if ! heal_disk_full; then
+      log_err "Could not auto-expand PVC (StorageClass may not support allowVolumeExpansion). Expand PVC manually before restarting pods."
+      return 1
+    fi
+    log_info "Waiting 10s for volume expansion to propagate before continuing recovery..."
+    sleep 10
   fi
 
   if [ "$FOUND_OOM" -eq 1 ]; then
-    log_err "HALTING AUTO-RECOVERY: OOMKilled (exit 137) detected."
-    cat <<EOF
-  Safe manual steps required BEFORE restarting PXC pods:
-    1. Increase spec.pxc.resources.limits.memory (and ensure innodb_buffer_pool_size is <= 60-70% of container memory limit).
-    2. Apply the updated PerconaXtraDBCluster/$CLUSTER manifest and let the Operator roll pods safely.
-EOF
+    log_warn "OOMKilled (exit 137) detected — raising PXC memory limit on CR..."
+    if ! heal_oom_killed; then
+      log_err "Memory limit bump skipped or failed; resolve OOM before restarting pods."
+      return 1
+    fi
+    log_info "Waiting for Operator to roll updated memory limits onto crashing pods..."
+    local opod
+    for opod in "${CRASHING_PXC_PODS[@]+"${CRASHING_PXC_PODS[@]}"}"; do
+      wait_and_heal_pod "$opod" 360 joiner 1 || return 1
+    done
     return 0
   fi
 
   if [ "$FOUND_CONFIG_OR_TLS" -eq 1 ]; then
-    log_err "HALTING AUTO-RECOVERY: Config, plugin, or TLS/Secret error detected."
+    log_err "HALTING AUTO-RECOVERY: Config, plugin, or TLS/Secret error detected (cannot be fixed by restarting pods)."
     cat <<EOF
   Inspect the saved/recent pod logs for the exact error line:
     kubectl -n $NAMESPACE logs <crashing-pod> -c pxc --previous --tail=80
-  Fix the invalid option in spec.pxc.configuration or missing/expired TLS Secret before restarting pods.
+  Fix the invalid option in spec.pxc.configuration or missing/expired TLS Secret before re-running.
 EOF
-    return 0
+    return 1
   fi
 
   # 2. Cluster paused

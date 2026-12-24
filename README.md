@@ -2,12 +2,14 @@
 
 `pxc-recover.sh` diagnoses `CrashLoopBackOff` pods in a Kubernetes **Percona XtraDB Cluster (PXC)** managed by the **Percona Operator for MySQL** (with **HAProxy**) and walks through methodical, **zero-data-loss** recovery.
 
-## Safety Guarantees
-- **100% Read-Only by Default:** Running without `--remediate` performs zero cluster mutations and prints the exact diagnosis and recommended commands.
-- **Explicit Interactive Gate (`--remediate`):** Prompts `[y/N]` (default `No`) before **every single** mutating `kubectl` command, showing the exact command and safety impact first.
-- **Zero Destructive PVC/Data Operations:** Never deletes PersistentVolumeClaims (`pvc`), never drops tables, and never wipes InnoDB data directories.
-- **Never Bootstraps Blindly:** Audits `/var/lib/mysql/grastate.dat` and logs across **all** PXC pods first (and uses Percona's `/var/lib/mysql/sleep-forever` + `mysqld --wsrep-recover` if `seqno: -1` across all pods) to select the node with the **highest `seqno`** before setting `safe_to_bootstrap: 1` (with an automatic backup of `grastate.dat`).
-- **Hard-Stops on Non-Restartable Faults:** Refuses to blindly restart pods when `DISK_FULL`, `OOM_KILLED` (`exit 137`), or `CONFIG_OR_TLS_ERROR` is detected, giving exact remediation instructions instead.
+## Modes & Safety Guarantees
+- **Diagnose-Only (Default):** Running without flags is 100% read-only—diagnoses the exact root cause and prints the prescribed remediation plan without mutating the cluster.
+- **Interactive Gated Mode (`--remediate`):** Diagnoses, prescribes, and prompts `[y/N]` before executing each fix.
+- **Autonomous Self-Healing Mode (`--auto` / `-y`):** Diagnoses, prescribes, and **automatically executes** all safe zero-data-loss fixes end-to-end without prompting—including online PVC expansion (if StorageClass allows), OOM memory limit bump, liveness/startup probe relaxation, active SST wait auto-extension, highest-`seqno` full-cluster bootstrap, L1/L2 joiner SST resync, and HAProxy recovery.
+- **Zero-Data-Loss Hard Walls (Enforced in ALL Modes):**
+  - Never deletes PVCs (`kubectl delete pvc` does not exist in the script).
+  - Never resets a joiner's datadir unless a **different** PXC pod is live-verified healthy Primary.
+  - Never guesses a bootstrap node on a full crash if no valid `seqno` can be recovered.
 
 ## Prerequisites
 - `kubectl` configured for your Kubernetes cluster
@@ -33,6 +35,9 @@ chmod +x pxc-recover.sh
 
 # 3. Interactive, gated zero-data-loss recovery (asks [y/N] before each step)
 ./pxc-recover.sh -n <namespace> -c <cluster-name> --remediate
+
+# 4. Fully autonomous self-healing recovery (diagnoses, prescribes & executes safe fixes automatically)
+./pxc-recover.sh -n <namespace> -c <cluster-name> --auto
 ```
 
 ## Diagnostic Phases & Root Causes Handled
