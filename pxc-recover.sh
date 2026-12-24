@@ -517,10 +517,11 @@ phase3_storage_and_locks() {
         sleep_flag="yes"
         FOUND_SLEEP_FOREVER=1
       fi
-      local num_pct
-      num_pct=$(printf "%s" "$disk_pct" | tr -dc '0-9')
-      if [ -n "$num_pct" ] && [ "$num_pct" -ge 95 ]; then
-        FOUND_DISK_FULL=1
+      if printf "%s" "$disk_pct" | grep -qE '^[0-9]{1,3}%$'; then
+        local num_pct="${disk_pct%\%}"
+        if [ "$num_pct" -ge 95 ]; then
+          FOUND_DISK_FULL=1
+        fi
       fi
       printf "  %-28s datadir_used=%-6s markers=[%s]\n" "$pod" "$disk_pct" "${locks:-none}"
     else
@@ -561,12 +562,9 @@ phase4_galera_audit() {
       fi
     fi
 
-    # 2. Collect current + previous pxc container logs for both seqno & root-cause clues (bounded by timeout)
-    local cur_log="" prev_log="" combined_log=""
-    cur_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c pxc --tail=250 2>/dev/null || true)
-    prev_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c pxc --previous --tail=250 2>/dev/null || true)
-    combined_log="${prev_log}
-${cur_log}"
+    # 2. Collect current + previous pxc container logs + datadir mysqld-error.log for seqno & root-cause clues
+    local combined_log=""
+    combined_log=$(collect_pxc_error_logs "$pod" "pxc")
     save_report "${pod}-pxc.log" "$combined_log"
 
     # If grastate was unavailable or seqno was -1, check recovered position in logs
@@ -690,6 +688,66 @@ phase5_classify() {
   fi
 }
 
+# --- Helper: Delete pod and wait until StatefulSet creates a NEW Pod UID ------
+# Prevents wait_and_heal_pod from seeing the OLD terminating pod's CrashLoopBackOff!
+delete_and_wait_new_pod() {
+  local pod="$1"
+  local old_uid=""
+  old_uid=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+
+  "${KUBECTL[@]}" delete pod "$pod" --wait=false || return 1
+
+  log_info "Waiting for StatefulSet to replace pod/$pod (old UID=${old_uid:-none})..."
+  local waited=0
+  while [ "$waited" -lt 90 ]; do
+    local pod_json cur_uid del_ts
+    pod_json=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pod "$pod" -o json 2>/dev/null || echo '{}')
+    cur_uid=$(printf "%s" "$pod_json" | jq -r '.metadata.uid // ""')
+    del_ts=$(printf "%s" "$pod_json" | jq -r '.metadata.deletionTimestamp // ""')
+    if [ -n "$cur_uid" ] && [ "$cur_uid" != "$old_uid" ] && [ -z "$del_ts" ]; then
+      log_ok "New pod/$pod created (UID=$cur_uid)."
+      return 0
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  log_warn "pod/$pod still terminating after 90s (old UID=$old_uid); continuing monitor..."
+  return 0
+}
+
+# --- Helper: Wait briefly for 'logs' or 'pxc' container to become exec-able ---
+wait_for_exec_container() {
+  local pod="$1"
+  local max_s="${2:-40}"
+  local w=0
+  local ctn=""
+  while [ "$w" -lt "$max_s" ]; do
+    if ctn=$(find_exec_container "$pod" 2>/dev/null); then
+      echo "$ctn"
+      return 0
+    fi
+    sleep 2
+    w=$((w + 2))
+  done
+  return 1
+}
+
+# --- Helper: Collect real MySQL/SST error logs (container stdout + datadir mysqld-error.log) ---
+collect_pxc_error_logs() {
+  local pod="$1"
+  local ctn_name="${2:-pxc}"
+  local cur_log prev_log err_file_log sst_log
+  cur_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c "$ctn_name" --tail=100 2>/dev/null || true)
+  prev_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c "$ctn_name" --previous --tail=100 2>/dev/null || true)
+  err_file_log=""
+  sst_log=""
+  if [ "$ctn_name" = "pxc" ] && exec_in_datadir "$pod" "true" >/dev/null 2>&1; then
+    err_file_log=$(exec_in_datadir "$pod" "tail -n 80 /var/lib/mysql/mysqld-error.log 2>/dev/null || true" || true)
+    sst_log=$(exec_in_datadir "$pod" "tail -n 40 /var/lib/mysql/innobackup.prepare.log /var/lib/mysql/innobackup.move.log 2>/dev/null || true" || true)
+  fi
+  printf "%s\n%s\n%s\n%s\n" "$prev_log" "$cur_log" "$err_file_log" "$sst_log"
+}
+
 # --- Helper: Verify at least one healthy Primary PXC pod is online right now --
 verify_healthy_primary() {
   local exclude_pod="${1:-}"
@@ -805,18 +863,34 @@ diagnose_and_escalate_pod() {
     printf "%s\n" "$pod_events" | sed 's/^/    /'
   fi
 
-  # 2. Collect current + previous logs and highlight failure lines
-  local cur_log prev_log combined_log err_lines
-  cur_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c "$ctn_name" --tail=80 2>/dev/null || true)
-  prev_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c "$ctn_name" --previous --tail=80 2>/dev/null || true)
-  combined_log="${prev_log}
-${cur_log}"
+  # 2. Collect current + previous logs + /var/lib/mysql/mysqld-error.log + innobackup SST logs
+  local combined_log err_lines pod_ip
+  pod_ip=$(printf "%s" "$pod_json" | jq -r '.status.podIP // ""')
+  combined_log=$(collect_pxc_error_logs "$pod" "$ctn_name")
   save_report "${pod}-stuck-attempt${attempt}.log" "$combined_log"
 
-  err_lines=$(printf "%s\n" "$combined_log" | grep -iE 'ERROR|FATAL|WSREP|SST|InnoDB|Killed|failed|denied|safe_to_bootstrap|No space|corrupt|inconsistent' | tail -n 12 || true)
+  err_lines=$(printf "%s\n" "$combined_log" | grep -iE 'ERROR|FATAL|WSREP|SST|InnoDB|Killed|failed|denied|safe_to_bootstrap|No space|corrupt|inconsistent|Can'\''t connect' | tail -n 15 || true)
   if [ -n "$err_lines" ]; then
-    log_warn "Key log lines from $pod (-c $ctn_name):"
+    log_warn "Key log lines from $pod (container + mysqld-error.log):"
     printf "%s\n" "$err_lines" | sed 's/^/    /'
+  fi
+
+  # Diagnose "Can't connect to MySQL server on '<IP>'" specifically (self vs peer/stale IP)
+  local conn_ip=""
+  conn_ip=$(printf "%s\n" "$combined_log" | grep -oE "Can't connect to MySQL server on '[^']+'" | tail -n 1 | sed "s/.*'\([^']*\)'.*/\1/" || true)
+  if [ -n "$conn_ip" ]; then
+    if [ "$conn_ip" = "$pod_ip" ] || [ "$conn_ip" = "127.0.0.1" ] || [ "$conn_ip" = "localhost" ]; then
+      log_info "Note: \"Can't connect to MySQL server on '$conn_ip'\" is $pod's own probe failing because local mysqld is not yet listening on 3306 (check mysqld-error.log lines above)."
+    else
+      local target_owner
+      target_owner=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pods -l "app.kubernetes.io/instance=${CLUSTER}" -o json 2>/dev/null | \
+        jq -r --arg ip "$conn_ip" '.items[] | select(.status.podIP == $ip) | "\(.metadata.name) (phase=\(.status.phase))"' | head -n 1 || true)
+      if [ -n "$target_owner" ]; then
+        log_warn "Connection failure target '$conn_ip' belongs to pod: $target_owner (check NetworkPolicy or donor health on ports 3306/4444/4567)."
+      else
+        log_warn "Connection failure target '$conn_ip' does NOT match any current pod IP — likely stale peer IP in gvwstate.dat or Service endpoints!"
+      fi
+    fi
   fi
 
   # 3. Inspect PVC datadir state (for PXC pods)
@@ -841,8 +915,10 @@ ${cur_log}"
   fi
 
   # --- Case B: Disk Full ---
-  local num_pct
-  num_pct=$(printf "%s" "$disk_pct" | tr -dc '0-9')
+  local num_pct=""
+  if printf "%s" "$disk_pct" | grep -qE '^[0-9]{1,3}%$'; then
+    num_pct="${disk_pct%\%}"
+  fi
   if ([ -n "$num_pct" ] && [ "$num_pct" -ge 95 ]) || printf "%s" "$combined_log" | grep -qiE 'No space left on device|ENOSPC'; then
     log_err "[BLOCKER: DISK_FULL] /var/lib/mysql on $pod is full ($disk_pct)."
     if [ "$attempt" -lt 2 ] && heal_disk_full; then
@@ -879,9 +955,9 @@ ${cur_log}"
     return 1
   fi
 
-  # Stop escalating after attempt 2 to avoid infinite loops
-  if [ "$attempt" -ge 2 ]; then
-    log_err "Escalation limit reached (attempt=$attempt) for $pod. Review logs/events above before taking further action."
+  # Stop escalating after attempt 3 (attempt 1 = L1, attempt 2 = L2, attempt 3 = post-L2 check)
+  if [ "$attempt" -ge 3 ]; then
+    log_err "Escalation limit reached after L1 + L2 recovery for $pod. Review mysqld-error.log / events above."
     return 1
   fi
 
@@ -932,24 +1008,26 @@ ${cur_log}"
     if donor=$(verify_healthy_primary "$pod"); then
       log_warn "[BLOCKER: JOINER_SST_OR_STATE] Joiner $pod failed to rejoin while healthy Primary ($donor) is Ready."
       local ctn=""
-      if ctn=$(find_exec_container "$pod" 2>/dev/null); then
-        # Level 1 Escalation: Clear Galera state/cache files ONLY to force a clean full SST from healthy Primary
-        if run_mutation \
-          "Escalation L1: Reset Galera state files on joiner $pod to force clean full SST from $donor" \
-          "Removes ONLY grastate.dat, gvwstate.dat, galera.cache, sst_in_progress on joiner $pod (authoritative data is live on Primary $donor)." \
-          "${KUBECTL[@]}" exec "$pod" -c "$ctn" -- rm -f /var/lib/mysql/grastate.dat /var/lib/mysql/gvwstate.dat /var/lib/mysql/galera.cache /var/lib/mysql/sst_in_progress; then
+      if ctn=$(wait_for_exec_container "$pod" 30); then
+        # Attempt 1 -> Level 1 Escalation: Clear Galera state/cache files ONLY to force clean SST
+        if [ "$attempt" -eq 1 ]; then
           if run_mutation \
-            "Restart joiner $pod for clean full SST" \
-            "Deletes pod/$pod so StatefulSet recreates it and streams a fresh full SST from Primary $donor." \
-            "${KUBECTL[@]}" delete pod "$pod"; then
-            if wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1)); then
-              return 0
+            "Escalation L1: Reset Galera state files on joiner $pod to force clean full SST from $donor" \
+            "Removes ONLY grastate.dat, gvwstate.dat, galera.cache, sst_in_progress on joiner $pod (authoritative data is live on Primary $donor)." \
+            "${KUBECTL[@]}" exec "$pod" -c "$ctn" -- rm -f /var/lib/mysql/grastate.dat /var/lib/mysql/gvwstate.dat /var/lib/mysql/galera.cache /var/lib/mysql/sst_in_progress; then
+            if run_mutation \
+              "Restart joiner $pod for clean full SST (L1)" \
+              "Deletes pod/$pod and waits for new Pod UID to stream a fresh SST from Primary $donor." \
+              delete_and_wait_new_pod "$pod"; then
+              wait_and_heal_pod "$pod" "$max_wait" "$role" 2
+              return $?
             fi
           fi
+          return 1
         fi
 
-        # Level 2 Escalation (only if L1 failed and logs show local InnoDB/SST corruption on this joiner)
-        if [ "$REMEDIATE" -eq 1 ] && printf "%s" "$combined_log" | grep -qiE 'WSREP_SST.*failed|InnoDB.*corrupt|Data directory is not empty|Inconsistent|Failed to apply write set|xtrabackup'; then
+        # Attempt 2 -> Level 2 Escalation: Clean joiner datadir ONLY (after pausing mysqld with sleep-forever so it can't race!)
+        if [ "$attempt" -eq 2 ] && [ "$REMEDIATE" -eq 1 ]; then
           if donor=$(verify_healthy_primary "$pod"); then
             log_warn "Escalation L2: Joiner $pod still fails after L1; authoritative data is live-verified on Primary $donor."
             local proceed_l2=0
@@ -957,16 +1035,20 @@ ${cur_log}"
               log_info "[AUTO] Executing L2 joiner-only clean datadir resync on $pod (Primary $donor untouched)..."
               proceed_l2=1
             else
-              printf "${C_BOLD}${C_YELLOW}To force a completely clean datadir resync on joiner %s ONLY (Primary %s stays untouched), type '%s' to confirm (or Enter to skip): ${C_RESET}" "$pod" "$donor" "$pod"
+              printf "%bTo force a completely clean datadir resync on joiner %s ONLY (Primary %s stays untouched), type '%s' to confirm (or Enter to skip): %b" "${C_BOLD}${C_YELLOW}" "$pod" "$donor" "$pod" "${C_RESET}"
               local typed=""
               read -r typed || typed=""
               [ "$typed" = "$pod" ] && proceed_l2=1
             fi
             if [ "$proceed_l2" -eq 1 ]; then
-              "${KUBECTL[@]}" exec "$pod" -c "$ctn" -- sh -c 'find /var/lib/mysql -mindepth 1 -maxdepth 1 ! -name "lost+found" -exec rm -rf {} +'
-              "${KUBECTL[@]}" delete pod "$pod"
-              wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
-              return $?
+              log_info "Cleaning /var/lib/mysql on joiner $pod via container '$ctn' (Primary $donor untouched)..."
+              if "${KUBECTL[@]}" exec "$pod" -c "$ctn" -- sh -c 'touch /var/lib/mysql/sleep-forever 2>/dev/null || true; find /var/lib/mysql -mindepth 1 -maxdepth 1 ! -name "lost+found" -exec rm -rf {} +'; then
+                delete_and_wait_new_pod "$pod"
+                wait_and_heal_pod "$pod" "$max_wait" "$role" 3
+                return $?
+              else
+                log_err "Failed to clean /var/lib/mysql via container '$ctn' on $pod (container may have read-only mount or exited)."
+              fi
             else
               log_warn "Skipped Level 2 joiner datadir reset."
             fi
@@ -1003,8 +1085,9 @@ wait_and_heal_pod() {
   log_info "Monitoring pod/$pod (up to ${max_wait}s, polling every ${POLL_INTERVAL_SECS}s; auto-extends on active SST, fails fast on repeat crash)..."
 
   while true; do
-    local pod_json phase is_ready ready_str restarts waiting_reason last_reason last_exit
+    local pod_json phase is_ready ready_str restarts waiting_reason last_reason last_exit del_ts
     pod_json=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pod "$pod" -o json 2>/dev/null || echo '{}')
+    del_ts=$(printf "%s" "$pod_json" | jq -r '.metadata.deletionTimestamp // ""')
     phase=$(printf "%s" "$pod_json" | jq -r '.status.phase // "Pending"')
     is_ready=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .ready] | .[0] // false)')
     ready_str=$(printf "%s" "$pod_json" | jq -r '((([.status.containerStatuses[]? | select(.ready==true)] | length) | tostring) + "/" + ((.status.containerStatuses // [] | length) | tostring))')
@@ -1012,6 +1095,13 @@ wait_and_heal_pod() {
     waiting_reason=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .state.waiting.reason] | .[0] // "")')
     last_reason=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .lastState.terminated.reason] | .[0] // "")')
     last_exit=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .lastState.terminated.exitCode] | .[0] // "")')
+
+    if [ -n "$del_ts" ]; then
+      printf "  [WAIT %3ds/%ds] %-24s terminating old pod (waiting for StatefulSet recreation)...\n" "$elapsed" "$max_wait" "$pod"
+      sleep "$POLL_INTERVAL_SECS"
+      elapsed=$((elapsed + POLL_INTERVAL_SECS))
+      continue
+    fi
 
     if [ "$is_ready" = "true" ]; then
       log_ok "pod/$pod is Ready (${elapsed}s elapsed, ready=${ready_str})."
@@ -1201,8 +1291,8 @@ EOF
 
       if run_mutation \
         "Restart crashing joiner pod $pod" \
-        "Deletes pod/$pod while Primary (${READY_PXC_PODS[0]}) stays online. StatefulSet recreates $pod on its existing PVC to rejoin via IST/SST." \
-        "${KUBECTL[@]}" delete pod "$pod"; then
+        "Deletes pod/$pod while Primary (${READY_PXC_PODS[0]}) stays online. Waits for new Pod UID on its existing PVC to rejoin via IST/SST." \
+        delete_and_wait_new_pod "$pod"; then
         wait_and_heal_pod "$pod" 360 joiner 1 || {
           log_err "Stopping sequential rejoin because $pod did not become Ready."
           return 1
@@ -1289,8 +1379,8 @@ EOF
 
     if run_mutation \
       "Bootstrap primary node $boot_pod" \
-      "Deletes pod/$boot_pod so Operator starts it with safe_to_bootstrap=1 as the new Primary Component." \
-      "${KUBECTL[@]}" delete pod "$boot_pod"; then
+      "Deletes pod/$boot_pod and waits for new Pod UID to boot with safe_to_bootstrap=1 as the new Primary Component." \
+      delete_and_wait_new_pod "$boot_pod"; then
       wait_and_heal_pod "$boot_pod" 360 bootstrap 1 || {
         log_err "Bootstrap node $boot_pod did not become Ready. Stopping before touching other pods."
         return 1
@@ -1313,8 +1403,8 @@ EOF
         fi
         if run_mutation \
           "Rejoin peer pod $peer to Primary ($boot_pod)" \
-          "Deletes pod/$peer one at a time so it rejoins the healthy Primary via IST/SST." \
-          "${KUBECTL[@]}" delete pod "$peer"; then
+          "Deletes pod/$peer one at a time and waits for new Pod UID to rejoin the healthy Primary via IST/SST." \
+          delete_and_wait_new_pod "$peer"; then
           wait_and_heal_pod "$peer" 360 joiner 1 || {
             log_err "Peer $peer did not become Ready. Stopping sequential rejoin."
             return 1
