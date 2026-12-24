@@ -183,6 +183,7 @@ run_mutation() {
 
 # --- Portable Command Timeout (GNU timeout on Linux/WSL; pure-Bash on macOS) ---
 EXEC_TIMEOUT_SECS="${EXEC_TIMEOUT_SECS:-10}"
+POLL_INTERVAL_SECS="${POLL_INTERVAL_SECS:-8}"
 
 run_with_timeout() {
   local secs="$1"
@@ -673,18 +674,302 @@ phase5_classify() {
   fi
 }
 
-# --- Helper: Wait for a single PXC pod to become Ready ------------------------
-wait_for_pod_ready() {
+# --- Helper: Verify at least one healthy Primary PXC pod is online right now --
+verify_healthy_primary() {
+  local exclude_pod="${1:-}"
+  local rpod
+  for rpod in "${READY_PXC_PODS[@]+"${READY_PXC_PODS[@]}"}"; do
+    [ "$rpod" = "$exclude_pod" ] && continue
+    local p_ready
+    p_ready=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pod "$rpod" -o json 2>/dev/null | \
+      jq -r '([.status.containerStatuses[]? | select(.name=="pxc") | .ready] | .[0] // false)' 2>/dev/null || echo "false")
+    if [ "$p_ready" = "true" ]; then
+      echo "$rpod"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# --- Helper: Automatic Deep Diagnosis & Adaptive Escalation for Stuck Pod -----
+diagnose_and_escalate_pod() {
   local pod="$1"
-  local timeout="${2:-300s}"
-  log_info "Waiting up to $timeout for pod/$pod to become Ready..."
-  if "${KUBECTL[@]}" wait --for=condition=Ready "pod/${pod}" --timeout="$timeout"; then
-    log_ok "pod/$pod is Ready."
-    return 0
-  else
-    log_err "pod/$pod did not become Ready within $timeout. Inspect: kubectl -n $NAMESPACE logs $pod -c pxc --tail=50"
+  local role="$2"       # joiner | bootstrap | haproxy
+  local attempt="$3"    # 1 or 2 (prevents infinite loops)
+  local max_wait="$4"
+
+  log_step "Auto-Diagnosing why pod/$pod did not become Ready (role=$role, attempt=$attempt)..."
+
+  local ctn_name="pxc"
+  [ "$role" = "haproxy" ] && ctn_name="haproxy"
+
+  # 1. Inspect current pod state & recent events
+  local pod_json phase waiting_reason last_reason last_exit restarts
+  pod_json=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pod "$pod" -o json 2>/dev/null || echo '{}')
+  phase=$(printf "%s" "$pod_json" | jq -r '.status.phase // "Unknown"')
+  waiting_reason=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .state.waiting.reason] | .[0]) // ""')
+  last_reason=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .lastState.terminated.reason] | .[0]) // ""')
+  last_exit=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .lastState.terminated.exitCode] | .[0]) // ""')
+  restarts=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .restartCount] | .[0]) // 0')
+
+  printf "  Pod Status: phase=%s | restarts=%s | waiting=%s | last=%s(exit=%s)\n" \
+    "$phase" "$restarts" "${waiting_reason:-none}" "${last_reason:-none}" "${last_exit:-none}"
+
+  local pod_events
+  pod_events=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get events --field-selector "involvedObject.name=${pod}" --sort-by='.lastTimestamp' -o json 2>/dev/null | \
+    jq -r '.items[] | "\(.type) [\(.reason)] \(.message)"' | tail -n 8 || true)
+  if [ -n "$pod_events" ]; then
+    log_info "Recent events for $pod:"
+    printf "%s\n" "$pod_events" | sed 's/^/    /'
+  fi
+
+  # 2. Collect current + previous logs and highlight failure lines
+  local cur_log prev_log combined_log err_lines
+  cur_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c "$ctn_name" --tail=80 2>/dev/null || true)
+  prev_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c "$ctn_name" --previous --tail=80 2>/dev/null || true)
+  combined_log="${prev_log}
+${cur_log}"
+  save_report "${pod}-stuck-attempt${attempt}.log" "$combined_log"
+
+  err_lines=$(printf "%s\n" "$combined_log" | grep -iE 'ERROR|FATAL|WSREP|SST|InnoDB|Killed|failed|denied|safe_to_bootstrap|No space|corrupt|inconsistent' | tail -n 12 || true)
+  if [ -n "$err_lines" ]; then
+    log_warn "Key log lines from $pod (-c $ctn_name):"
+    printf "%s\n" "$err_lines" | sed 's/^/    /'
+  fi
+
+  # 3. Inspect PVC datadir state (for PXC pods)
+  local disk_pct="N/A" markers="none" grastate="" safe_flag=""
+  if [ "$role" != "haproxy" ] && exec_in_datadir "$pod" "true" >/dev/null 2>&1; then
+    disk_pct=$(exec_in_datadir "$pod" "df -P /var/lib/mysql 2>/dev/null | awk 'NR==2 {print \$5}'" || echo "N/A")
+    markers=$(exec_in_datadir "$pod" "for f in sleep-forever sst_in_progress gvwstate.dat galera.cache bootstrap.lock full-cluster-crash; do [ -e /var/lib/mysql/\$f ] && echo \$f; done" | tr '\n' ',' | sed 's/,$//' || true)
+    grastate=$(exec_in_datadir "$pod" "cat /var/lib/mysql/grastate.dat 2>/dev/null" || true)
+    safe_flag=$(printf "%s\n" "$grastate" | awk '/^safe_to_bootstrap:/ {print $2}' | tail -n 1 || true)
+    printf "  Datadir:    disk=%s | markers=[%s] | safe_to_bootstrap=%s\n" "$disk_pct" "${markers:-none}" "${safe_flag:-unknown}"
+  fi
+
+  # 4. Classify exact blocker & propose/run safe adaptive escalation
+  # --- Case A: OOMKilled ---
+  if [ "$last_reason" = "OOMKilled" ] || [ "$last_exit" = "137" ] || printf "%s" "$pod_events" | grep -qi 'OOMKill'; then
+    log_err "[BLOCKER: OOM_KILLED] $pod was OOMKilled (exit 137) during startup/recovery."
+    log_info "Action required: increase spec.pxc.resources.limits.memory (keep innodb_buffer_pool_size <= 65% of limit) in PerconaXtraDBCluster/$CLUSTER."
     return 1
   fi
+
+  # --- Case B: Disk Full ---
+  local num_pct
+  num_pct=$(printf "%s" "$disk_pct" | tr -dc '0-9')
+  if ([ -n "$num_pct" ] && [ "$num_pct" -ge 95 ]) || printf "%s" "$combined_log" | grep -qiE 'No space left on device|ENOSPC'; then
+    log_err "[BLOCKER: DISK_FULL] /var/lib/mysql on $pod is full ($disk_pct). Expand the PVC before retrying."
+    return 1
+  fi
+
+  # --- Case C: Scheduling / Volume Multi-Attach ---
+  if [ "$phase" = "Pending" ] || printf "%s" "$pod_events" | grep -qiE 'Multi-Attach|FailedAttachVolume|FailedScheduling|FailedMount'; then
+    log_err "[BLOCKER: SCHEDULING_OR_VOLUME] $pod is blocked by Kubernetes scheduling or PVC attachment (see events above)."
+    log_info "If Multi-Attach error: check 'kubectl get volumeattachments' for the old node still holding the PVC."
+    return 1
+  fi
+
+  # --- Case D: Startup/Liveness Probe Killing Slow Recovery ---
+  if printf "%s" "$pod_events" | grep -qiE 'Startup probe failed|Liveness probe failed|Killing container'; then
+    log_err "[BLOCKER: PROBE_TIMEOUT] Kubelet is killing $pod before InnoDB/SST recovery completes."
+    log_info "Action required: increase spec.pxc.livenessProbes.initialDelaySeconds / failureThreshold (or startupProbe) in PerconaXtraDBCluster/$CLUSTER."
+    return 1
+  fi
+
+  # --- Case E: Auth / TLS / Config Error ---
+  if printf "%s" "$combined_log" | grep -qiE 'SSL error|certificate verify failed|Access denied for user|unknown variable|Plugin .* is not loaded'; then
+    log_err "[BLOCKER: CONFIG_OR_TLS_AUTH] Config, credential, or TLS error detected (see log lines above). Fix the CR/Secret before retrying."
+    return 1
+  fi
+
+  # Stop escalating after attempt 2 to avoid infinite loops
+  if [ "$attempt" -ge 2 ]; then
+    log_err "Escalation limit reached (attempt=$attempt) for $pod. Review logs/events above before taking further action."
+    return 1
+  fi
+
+  # --- Case F: Stale sleep-forever ---
+  if printf "%s" "$markers" | grep -q "sleep-forever"; then
+    log_warn "[BLOCKER: SLEEP_FOREVER] /var/lib/mysql/sleep-forever is preventing mysqld from starting on $pod."
+    local ctn
+    ctn=$(find_exec_container "$pod" || echo "logs")
+    if run_mutation \
+      "Escalation: Remove sleep-forever on $pod and restart" \
+      "Removes /var/lib/mysql/sleep-forever (no DB files touched) and recreates $pod." \
+      "${KUBECTL[@]}" exec "$pod" -c "$ctn" -- rm -f /var/lib/mysql/sleep-forever; then
+      if run_mutation \
+        "Restart $pod after removing sleep-forever" \
+        "Deletes pod/$pod so StatefulSet boots mysqld normally." \
+        "${KUBECTL[@]}" delete pod "$pod"; then
+        wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
+        return $?
+      fi
+    fi
+    return 1
+  fi
+
+  # --- Case G: Bootstrap rejected (safe_to_bootstrap: 0 on bootstrap node) ---
+  if [ "$role" = "bootstrap" ] && ( [ "$safe_flag" = "0" ] || printf "%s" "$combined_log" | grep -qiE 'safe_to_bootstrap|It may not be safe to bootstrap|Failed to establish connection' ); then
+    log_warn "[BLOCKER: BOOTSTRAP_REJECTED] $pod refused to bootstrap (safe_to_bootstrap=${safe_flag:-0})."
+    local ctn
+    ctn=$(find_exec_container "$pod" || echo "logs")
+    if run_mutation \
+      "Escalation: Back up grastate.dat, set safe_to_bootstrap: 1, and clear stale gvwstate.dat on $pod" \
+      "Enables clean bootstrap on the verified highest-seqno node ($pod) without touching InnoDB data." \
+      "${KUBECTL[@]}" exec "$pod" -c "$ctn" -- sh -c \
+        "cp -p /var/lib/mysql/grastate.dat /var/lib/mysql/grastate.dat.bak.\$(date +%s) 2>/dev/null || true; sed -i 's/safe_to_bootstrap: 0/safe_to_bootstrap: 1/' /var/lib/mysql/grastate.dat && rm -f /var/lib/mysql/gvwstate.dat /var/lib/mysql/sst_in_progress && cat /var/lib/mysql/grastate.dat"; then
+      if run_mutation \
+        "Restart bootstrap pod $pod" \
+        "Deletes pod/$pod so it boots as the Primary Component with safe_to_bootstrap=1." \
+        "${KUBECTL[@]}" delete pod "$pod"; then
+        wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
+        return $?
+      fi
+    fi
+    return 1
+  fi
+
+  # --- Case H: Joiner failed SST / Galera state mismatch while healthy Primary is alive ---
+  if [ "$role" = "joiner" ]; then
+    local donor=""
+    if donor=$(verify_healthy_primary "$pod"); then
+      log_warn "[BLOCKER: JOINER_SST_OR_STATE] Joiner $pod failed to rejoin while healthy Primary ($donor) is Ready."
+      local ctn=""
+      if ctn=$(find_exec_container "$pod" 2>/dev/null); then
+        # Level 1 Escalation: Clear Galera state/cache files ONLY to force a clean full SST from healthy Primary
+        if run_mutation \
+          "Escalation L1: Reset Galera state files on joiner $pod to force clean full SST from $donor" \
+          "Removes ONLY grastate.dat, gvwstate.dat, galera.cache, sst_in_progress on joiner $pod (authoritative data is live on Primary $donor)." \
+          "${KUBECTL[@]}" exec "$pod" -c "$ctn" -- rm -f /var/lib/mysql/grastate.dat /var/lib/mysql/gvwstate.dat /var/lib/mysql/galera.cache /var/lib/mysql/sst_in_progress; then
+          if run_mutation \
+            "Restart joiner $pod for clean full SST" \
+            "Deletes pod/$pod so StatefulSet recreates it and streams a fresh full SST from Primary $donor." \
+            "${KUBECTL[@]}" delete pod "$pod"; then
+            if wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1)); then
+              return 0
+            fi
+          fi
+        fi
+
+        # Level 2 Escalation (only if L1 failed and logs show local InnoDB/SST corruption on this joiner)
+        if [ "$REMEDIATE" -eq 1 ] && printf "%s" "$combined_log" | grep -qiE 'WSREP_SST.*failed|InnoDB.*corrupt|Data directory is not empty|Inconsistent|Failed to apply write set|xtrabackup'; then
+          if donor=$(verify_healthy_primary "$pod"); then
+            log_warn "Escalation L2 Available: Joiner $pod still fails to rejoin; authoritative data is confirmed live on Primary $donor."
+            printf "${C_BOLD}${C_YELLOW}To force a completely clean datadir resync on joiner %s ONLY (Primary %s stays untouched), type '%s' to confirm (or Enter to skip): ${C_RESET}" "$pod" "$donor" "$pod"
+            local typed=""
+            read -r typed || typed=""
+            if [ "$typed" = "$pod" ]; then
+              log_info "Cleaning joiner datadir on $pod (Primary $donor verified healthy) and triggering fresh SST..."
+              "${KUBECTL[@]}" exec "$pod" -c "$ctn" -- sh -c 'find /var/lib/mysql -mindepth 1 -maxdepth 1 ! -name "lost+found" -exec rm -rf {} +'
+              "${KUBECTL[@]}" delete pod "$pod"
+              wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
+              return $?
+            else
+              log_warn "Skipped Level 2 joiner datadir reset."
+            fi
+          fi
+        fi
+      else
+        log_err "Cannot exec into $pod (-c logs or -c pxc) to inspect/reset Galera state."
+      fi
+    else
+      log_err "SAFETY STOP: No verified healthy Primary pod found — refusing joiner state reset to protect data."
+    fi
+    return 1
+  fi
+
+  log_err "Could not automatically classify blocker on $pod. Review the log lines and events above."
+  return 1
+}
+
+# --- Helper: Smart, Self-Healing Wait Loop for a Single Pod -------------------
+wait_and_heal_pod() {
+  local pod="$1"
+  local max_wait="${2:-360}"
+  local role="${3:-joiner}"
+  local attempt="${4:-1}"
+
+  local ctn_name="pxc"
+  [ "$role" = "haproxy" ] && ctn_name="haproxy"
+
+  # Strip trailing 's' if caller passed e.g. 360s
+  max_wait="${max_wait%s}"
+  local elapsed=0
+  local fail_fast_hits=0
+
+  log_info "Monitoring pod/$pod (up to ${max_wait}s, polling every ${POLL_INTERVAL_SECS}s; auto-extends on active SST, fails fast on repeat crash)..."
+
+  while true; do
+    local pod_json phase is_ready ready_str restarts waiting_reason last_reason last_exit
+    pod_json=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pod "$pod" -o json 2>/dev/null || echo '{}')
+    phase=$(printf "%s" "$pod_json" | jq -r '.status.phase // "Pending"')
+    is_ready=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .ready] | .[0] // false)')
+    ready_str=$(printf "%s" "$pod_json" | jq -r '((([.status.containerStatuses[]? | select(.ready==true)] | length) | tostring) + "/" + ((.status.containerStatuses // [] | length) | tostring))')
+    restarts=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .restartCount] | .[0] // 0)')
+    waiting_reason=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .state.waiting.reason] | .[0] // "")')
+    last_reason=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .lastState.terminated.reason] | .[0] // "")')
+    last_exit=$(printf "%s" "$pod_json" | jq -r --arg c "$ctn_name" '([.status.containerStatuses[]? | select(.name==$c) | .lastState.terminated.exitCode] | .[0] // "")')
+
+    if [ "$is_ready" = "true" ]; then
+      log_ok "pod/$pod is Ready (${elapsed}s elapsed, ready=${ready_str})."
+      return 0
+    fi
+
+    # Peek at the latest log line to detect active SST / InnoDB recovery
+    local tail_log last_line sst_active=0
+    tail_log=$(run_with_timeout 5 "${KUBECTL[@]}" logs --request-timeout=4s "$pod" -c "$ctn_name" --tail=6 2>/dev/null || true)
+    last_line=$(printf "%s\n" "$tail_log" | awk 'NF {line=$0} END {print substr(line,1,85)}')
+    if printf "%s" "$tail_log" | grep -qiE 'WSREP_SST|xtrabackup|streaming|Receiving IST|InnoDB.*recovery|Applying batch|SST in progress'; then
+      sst_active=1
+    fi
+
+    printf "  [WAIT %3ds/%ds] %-24s phase=%-9s ready=%-4s restarts=%-2s state=%-18s %s\n" \
+      "$elapsed" "$max_wait" "$pod" "$phase" "$ready_str" "$restarts" "${waiting_reason:-Running}" "${last_line:+| $last_line}"
+
+    # Fail-fast on repeat crash / OOM / unrecoverable waiting reason (don't waste 6 minutes!)
+    if [ "$waiting_reason" = "CrashLoopBackOff" ] || [ "$last_reason" = "OOMKilled" ] || \
+       [ "$waiting_reason" = "CreateContainerConfigError" ] || [ "$waiting_reason" = "ImagePullBackOff" ] || \
+       ([ "$elapsed" -ge 16 ] && [ "$restarts" -ge 2 ]); then
+      fail_fast_hits=$((fail_fast_hits + 1))
+      if [ "$fail_fast_hits" -ge 2 ] || [ "$waiting_reason" = "CrashLoopBackOff" ] || [ "$last_reason" = "OOMKilled" ]; then
+        log_warn "Fail-fast triggered on $pod (state=${waiting_reason:-restarting}, restarts=$restarts, last=${last_reason:-none}(${last_exit:-?}))."
+        diagnose_and_escalate_pod "$pod" "$role" "$attempt" "$max_wait"
+        return $?
+      fi
+    fi
+
+    # Check timeout (with smart extension if SST / InnoDB recovery is actively progressing!)
+    if [ "$elapsed" -ge "$max_wait" ]; then
+      if [ "$sst_active" -eq 1 ] && [ "$restarts" -eq 0 ] && [ "$phase" = "Running" ]; then
+        log_warn "pod/$pod is still actively running SST/InnoDB recovery after ${max_wait}s (do NOT interrupt!)."
+        if [ "$REMEDIATE" -eq 1 ]; then
+          printf "${C_BOLD}Extend wait for %s by another 300s while SST finishes? [Y/n]: ${C_RESET}" "$pod"
+          local ext=""
+          read -r ext || ext="n"
+          case "$ext" in
+            n|N|no|NO)
+              log_warn "Stopped waiting by user request (pod/$pod left running untouched)."
+              return 1
+              ;;
+            *)
+              max_wait=$((max_wait + 300))
+              log_info "Extended wait window to ${max_wait}s..."
+              ;;
+          esac
+        else
+          return 1
+        fi
+      else
+        log_err "pod/$pod did not become Ready within ${max_wait}s."
+        diagnose_and_escalate_pod "$pod" "$role" "$attempt" "$max_wait"
+        return $?
+      fi
+    fi
+
+    sleep "$POLL_INTERVAL_SECS"
+    elapsed=$((elapsed + POLL_INTERVAL_SECS))
+  done
 }
 
 # --- Helper: Identify highest-seqno pod index ---------------------------------
@@ -767,7 +1052,7 @@ EOF
           run_mutation \
             "Restart $pod so Operator boots mysqld" \
             "Deletes pod/$pod; StatefulSet recreates it attached to the same PVC." \
-            "${KUBECTL[@]}" delete pod "$pod" && wait_for_pod_ready "$pod" 300s || true
+            "${KUBECTL[@]}" delete pod "$pod" && wait_and_heal_pod "$pod" 300 joiner 1 || true
         fi
       fi
       i=$((i + 1))
@@ -779,6 +1064,21 @@ EOF
     log_step "Partial Crash Recovery: Primary is healthy (${READY_PXC_PODS[*]}). Rejoining ${#CRASHING_PXC_PODS[@]} pod(s) one at a time."
     local pod
     for pod in "${CRASHING_PXC_PODS[@]}"; do
+      # Guard: if pod is currently Running with 0 restarts and actively streaming an SST, monitor it instead of deleting!
+      local pre_log
+      pre_log=$(run_with_timeout 5 "${KUBECTL[@]}" logs --request-timeout=4s "$pod" -c pxc --tail=10 2>/dev/null || true)
+      local pre_restarts pre_phase
+      pre_restarts=$(run_with_timeout 5 "${KUBECTL[@]}" get pod "$pod" -o json 2>/dev/null | jq -r '([.status.containerStatuses[]? | select(.name=="pxc") | .restartCount] | .[0]) // 99')
+      pre_phase=$(run_with_timeout 5 "${KUBECTL[@]}" get pod "$pod" -o json 2>/dev/null | jq -r '.status.phase // ""')
+      if [ "$pre_phase" = "Running" ] && [ "$pre_restarts" = "0" ] && printf "%s" "$pre_log" | grep -qiE 'WSREP_SST|xtrabackup|streaming|Receiving IST|InnoDB.*recovery|Applying batch'; then
+        log_warn "pod/$pod appears to be actively running SST/InnoDB recovery right now — monitoring instead of restarting!"
+        wait_and_heal_pod "$pod" 360 joiner 1 || {
+          log_err "Stopping sequential rejoin because $pod did not become Ready."
+          return 1
+        }
+        continue
+      fi
+
       # Clean ONLY stale sst_in_progress / gvwstate.dat lock files if present (never data files!)
       local ctn=""
       if ctn=$(find_exec_container "$pod" 2>/dev/null); then
@@ -796,7 +1096,7 @@ EOF
         "Restart crashing joiner pod $pod" \
         "Deletes pod/$pod while Primary (${READY_PXC_PODS[0]}) stays online. StatefulSet recreates $pod on its existing PVC to rejoin via IST/SST." \
         "${KUBECTL[@]}" delete pod "$pod"; then
-        wait_for_pod_ready "$pod" 360s || {
+        wait_and_heal_pod "$pod" 360 joiner 1 || {
           log_err "Stopping sequential rejoin because $pod did not become Ready."
           return 1
         }
@@ -884,10 +1184,11 @@ EOF
       "Bootstrap primary node $boot_pod" \
       "Deletes pod/$boot_pod so Operator starts it with safe_to_bootstrap=1 as the new Primary Component." \
       "${KUBECTL[@]}" delete pod "$boot_pod"; then
-      wait_for_pod_ready "$boot_pod" 360s || {
+      wait_and_heal_pod "$boot_pod" 360 bootstrap 1 || {
         log_err "Bootstrap node $boot_pod did not become Ready. Stopping before touching other pods."
         return 1
       }
+      READY_PXC_PODS+=("$boot_pod")
     fi
 
     # Now rejoin remaining pods one at a time
@@ -907,7 +1208,7 @@ EOF
           "Rejoin peer pod $peer to Primary ($boot_pod)" \
           "Deletes pod/$peer one at a time so it rejoins the healthy Primary via IST/SST." \
           "${KUBECTL[@]}" delete pod "$peer"; then
-          wait_for_pod_ready "$peer" 360s || {
+          wait_and_heal_pod "$peer" 360 joiner 1 || {
             log_err "Peer $peer did not become Ready. Stopping sequential rejoin."
             return 1
           }
@@ -926,7 +1227,7 @@ EOF
         "Restart unhealthy HAProxy pod $hpod" \
         "Stateless proxy restart; StatefulSet recreates $hpod and re-registers PXC writer/replica backends." \
         "${KUBECTL[@]}" delete pod "$hpod"; then
-        wait_for_pod_ready "$hpod" 180s || true
+        wait_and_heal_pod "$hpod" 180 haproxy 1 || true
       fi
     done
   fi
