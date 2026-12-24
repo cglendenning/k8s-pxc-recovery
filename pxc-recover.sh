@@ -45,6 +45,7 @@ FOUND_PAUSED=0
 FOUND_DISK_FULL=0
 FOUND_OOM=0
 FOUND_CONFIG_OR_TLS=0
+CONFIG_ERROR_DETAIL=""
 FOUND_SLEEP_FOREVER=0
 FOUND_FULL_CRASH=0
 FOUND_PARTIAL_SST=0
@@ -580,12 +581,17 @@ phase4_galera_audit() {
       fi
     fi
 
-    # Classify log error signatures
-    if printf "%s" "$combined_log" | grep -qiE 'No space left on device|ENOSPC|Error writing file.*Errcode: 28'; then
-      FOUND_DISK_FULL=1
-    fi
-    if printf "%s" "$combined_log" | grep -qiE 'unknown variable|SSL error|certificate verify failed|mysql_upgrade: command not found|Plugin .* is not loaded|Access denied for user'; then
-      FOUND_CONFIG_OR_TLS=1
+    # Classify genuine fatal startup errors on CRASHING pods only (never healthy pods or stray client 'Access denied' lines)
+    if ! is_pod_ready "$pod"; then
+      if printf "%s" "$combined_log" | grep -qiE 'No space left on device|ENOSPC|Error writing file.*Errcode: 28'; then
+        FOUND_DISK_FULL=1
+      fi
+      local cfg_match=""
+      cfg_match=$(printf "%s\n" "$combined_log" | grep -iE 'unknown variable|Plugin '\''[^'\'']+'\'' is not loaded' | tail -n 1 || true)
+      if [ -n "$cfg_match" ]; then
+        FOUND_CONFIG_OR_TLS=1
+        CONFIG_ERROR_DETAIL="$cfg_match"
+      fi
     fi
 
     POD_UUIDS[$idx]="${uuid:-unknown}"
@@ -831,6 +837,49 @@ heal_probe_timeout() {
     "${KUBECTL[@]}" patch pxc "$CLUSTER" --type merge -p '{"spec":{"pxc":{"livenessProbes":{"initialDelaySeconds":300,"periodSeconds":15,"failureThreshold":10}}}}'
 }
 
+heal_config_error() {
+  local detail="$1"
+  local cr_json cur_cfg new_cfg
+  cr_json=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" get pxc "$CLUSTER" -o json 2>/dev/null || echo '{}')
+  cur_cfg=$(printf "%s" "$cr_json" | jq -r '.spec.pxc.configuration // ""')
+
+  # 1. Invalid my.cnf option: unknown variable '<opt>=...'
+  if printf "%s" "$detail" | grep -qi 'unknown variable'; then
+    local bad_opt
+    bad_opt=$(printf "%s" "$detail" | sed -E "s/.*unknown variable '([^'=]+).*/\1/i" || true)
+    if [ -n "$bad_opt" ] && [ -n "$cur_cfg" ] && printf "%s" "$cur_cfg" | grep -qi "$bad_opt"; then
+      new_cfg=$(printf "%s\n" "$cur_cfg" | grep -viE "^[[:space:]]*${bad_opt}[[:space:]]*(=|$)")
+      local patch_payload
+      patch_payload=$(jq -nc --arg c "$new_cfg" '{spec:{pxc:{configuration:$c}}}')
+      run_mutation \
+        "Remove invalid my.cnf option '$bad_opt' from PerconaXtraDBCluster/$CLUSTER spec.pxc.configuration" \
+        "Strips the rejected mysqld option ('$bad_opt') that prevented pod startup." \
+        "${KUBECTL[@]}" patch pxc "$CLUSTER" --type merge -p "$patch_payload"
+      return $?
+    fi
+  fi
+
+  # 2. MySQL 8.4 missing mysql_native_password plugin
+  if printf "%s" "$detail" | grep -qi "Plugin 'mysql_native_password' is not loaded"; then
+    if ! printf "%s" "$cur_cfg" | grep -qi 'mysql_native_password'; then
+      if printf "%s" "$cur_cfg" | grep -q '\[mysqld\]'; then
+        new_cfg=$(printf "%s\nmysql_native_password=ON\n" "$cur_cfg")
+      else
+        new_cfg=$(printf "[mysqld]\nmysql_native_password=ON\n%s\n" "$cur_cfg")
+      fi
+      local patch_payload
+      patch_payload=$(jq -nc --arg c "$new_cfg" '{spec:{pxc:{configuration:$c}}}')
+      run_mutation \
+        "Enable mysql_native_password=ON in PerconaXtraDBCluster/$CLUSTER spec.pxc.configuration" \
+        "Loads mysql_native_password plugin required by legacy clients/probes on MySQL 8.4." \
+        "${KUBECTL[@]}" patch pxc "$CLUSTER" --type merge -p "$patch_payload"
+      return $?
+    fi
+  fi
+
+  return 1
+}
+
 # --- Helper: Automatic Deep Diagnosis & Adaptive Escalation for Stuck Pod -----
 diagnose_and_escalate_pod() {
   local pod="$1"
@@ -949,10 +998,15 @@ diagnose_and_escalate_pod() {
     return 1
   fi
 
-  # --- Case E: Auth / TLS / Config Error ---
-  if printf "%s" "$combined_log" | grep -qiE 'SSL error|certificate verify failed|Access denied for user|unknown variable|Plugin .* is not loaded'; then
-    log_err "[BLOCKER: CONFIG_OR_TLS_AUTH] Config, credential, or TLS error detected (see log lines above). Fix the CR/Secret before retrying."
-    return 1
+  # --- Case E: Genuine fatal my.cnf option or plugin error (auto-fix in CR, never dead-end!) ---
+  local fatal_cfg=""
+  fatal_cfg=$(printf "%s\n" "$combined_log" | grep -iE 'unknown variable|Plugin '\''[^'\'']+'\'' is not loaded' | tail -n 1 || true)
+  if [ -n "$fatal_cfg" ] && [ "$attempt" -lt 2 ]; then
+    log_warn "[BLOCKER: CONFIG_ERROR] Detected fatal mysqld config error: $fatal_cfg"
+    if heal_config_error "$fatal_cfg"; then
+      wait_and_heal_pod "$pod" "$max_wait" "$role" $((attempt + 1))
+      return $?
+    fi
   fi
 
   # Stop escalating after attempt 3 (attempt 1 = L1, attempt 2 = L2, attempt 3 = post-L2 check)
@@ -1216,13 +1270,8 @@ phase6_remediate() {
   fi
 
   if [ "$FOUND_CONFIG_OR_TLS" -eq 1 ]; then
-    log_err "HALTING AUTO-RECOVERY: Config, plugin, or TLS/Secret error detected (cannot be fixed by restarting pods)."
-    cat <<EOF
-  Inspect the saved/recent pod logs for the exact error line:
-    kubectl -n $NAMESPACE logs <crashing-pod> -c pxc --previous --tail=80
-  Fix the invalid option in spec.pxc.configuration or missing/expired TLS Secret before re-running.
-EOF
-    return 1
+    log_warn "Detected fatal mysqld config/plugin error (${CONFIG_ERROR_DETAIL:-check pod events}) — attempting automated CR fix before continuing recovery..."
+    heal_config_error "$CONFIG_ERROR_DETAIL" || log_warn "Could not auto-patch CR config; continuing with pod/cluster recovery..."
   fi
 
   # 2. Cluster paused
