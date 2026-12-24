@@ -181,34 +181,83 @@ run_mutation() {
   esac
 }
 
-# --- Helper: Run command inside pod (prefers running 'pxc', falls back to 'logs' sidecar) ---
+# --- Portable Command Timeout (GNU timeout on Linux/WSL; pure-Bash on macOS) ---
+EXEC_TIMEOUT_SECS="${EXEC_TIMEOUT_SECS:-10}"
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@" </dev/null
+    return $?
+  fi
+  "$@" </dev/null &
+  local pid=$!
+  (
+    sleep "$secs"
+    kill -TERM "$pid" 2>/dev/null || true
+    sleep 1
+    kill -KILL "$pid" 2>/dev/null || true
+  ) &
+  local watcher=$!
+  local rc=0
+  wait "$pid" 2>/dev/null || rc=$?
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
+  return "$rc"
+}
+
+is_pod_ready() {
+  local target="$1"
+  local rp
+  for rp in "${READY_PXC_PODS[@]+"${READY_PXC_PODS[@]}"}"; do
+    if [ "$rp" = "$target" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# --- Helper: Run command inside pod with timeout (prefers 'logs' if pxc is crashing) ---
 exec_in_datadir() {
   local pod="$1"
   local cmd="$2"
   local out=""
+  local containers=()
 
-  if out=$("${KUBECTL[@]}" exec "$pod" -c pxc -- sh -c "$cmd" 2>/dev/null); then
-    printf "%s" "$out"
-    return 0
+  if is_pod_ready "$pod"; then
+    containers=(pxc logs)
+  else
+    containers=(logs pxc)
   fi
-  if out=$("${KUBECTL[@]}" exec "$pod" -c logs -- sh -c "$cmd" 2>/dev/null); then
-    printf "%s" "$out"
-    return 0
-  fi
+
+  local ctn
+  for ctn in "${containers[@]}"; do
+    if out=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" exec --request-timeout=8s "$pod" -c "$ctn" -- sh -c "$cmd" 2>/dev/null); then
+      printf "%s" "$out"
+      return 0
+    fi
+  done
   return 1
 }
 
 # --- Helper: Which container is currently exec-able for /var/lib/mysql? -------
 find_exec_container() {
   local pod="$1"
-  if "${KUBECTL[@]}" exec "$pod" -c pxc -- true >/dev/null 2>&1; then
-    echo "pxc"
-    return 0
+  local containers=()
+  if is_pod_ready "$pod"; then
+    containers=(pxc logs)
+  else
+    containers=(logs pxc)
   fi
-  if "${KUBECTL[@]}" exec "$pod" -c logs -- true >/dev/null 2>&1; then
-    echo "logs"
-    return 0
-  fi
+
+  local ctn
+  for ctn in "${containers[@]}"; do
+    if run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" exec --request-timeout=8s "$pod" -c "$ctn" -- true >/dev/null 2>&1; then
+      echo "$ctn"
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -285,24 +334,50 @@ phase1_preflight() {
     log_warn "Cluster CR has spec.pause=true — pods will stay scaled down until unpaused."
   fi
 
-  # Check Percona Operator pod(s)
-  local op_pods
-  op_pods=$("${KUBECTL[@]}" get pods -l "app.kubernetes.io/name=percona-xtradb-cluster-operator" -o json 2>/dev/null || echo '{"items":[]}')
-  local op_count
-  op_count=$(printf "%s" "$op_pods" | jq '.items | length')
+  # Check Percona Operator pod(s) across YAML bundle, Helm (pxc-operator), OLM, image match, and cluster-wide fallback
+  local op_jq='
+    [ .items[] | select(
+      ((.metadata.labels["name"] // "") | test("percona-xtradb-cluster-operator|pxc-operator"; "i")) or
+      ((.metadata.labels["app.kubernetes.io/name"] // "") | test("percona-xtradb-cluster-operator|pxc-operator"; "i")) or
+      ((.metadata.labels["app"] // "") | test("percona-xtradb-cluster-operator|pxc-operator"; "i")) or
+      ((.metadata.name // "") | test("percona-xtradb-cluster-operator|pxc-operator"; "i")) or
+      ([.spec.containers[]?.image // ""] | any(test("percona-xtradb-cluster-operator|pxc-operator"; "i")))
+    ) ]
+  '
+  local ns_pods_json op_items op_count op_ns
+  ns_pods_json=$("${KUBECTL[@]}" get pods -o json 2>/dev/null || echo '{"items":[]}')
+  op_items=$(printf "%s" "$ns_pods_json" | jq -c "$op_jq")
+  op_count=$(printf "%s" "$op_items" | jq 'length')
+  op_ns="$NAMESPACE"
+
   if [ "$op_count" -eq 0 ]; then
-    log_warn "No Percona PXC Operator pod found in namespace '$NAMESPACE' (may be cluster-wide in another namespace)."
+    local base_kubectl=(kubectl)
+    [ -n "$KUBE_CONTEXT" ] && base_kubectl+=(--context "$KUBE_CONTEXT")
+    local all_pods_json
+    all_pods_json=$("${base_kubectl[@]}" get pods -A -o json 2>/dev/null || echo '{"items":[]}')
+    op_items=$(printf "%s" "$all_pods_json" | jq -c "$op_jq")
+    op_count=$(printf "%s" "$op_items" | jq 'length')
+    if [ "$op_count" -gt 0 ]; then
+      op_ns=$(printf "%s" "$op_items" | jq -r '.[0].metadata.namespace // ""')
+    fi
+  fi
+
+  if [ "$op_count" -eq 0 ]; then
+    log_warn "No Percona PXC Operator pod found in namespace '$NAMESPACE' or cluster-wide."
   else
-    printf "%s" "$op_pods" | jq -r '.items[] | "  Operator Pod:   \(.metadata.name) | phase=\(.status.phase) | ready=\([.status.containerStatuses[]?.ready] | all)"'
+    printf "%s" "$op_items" | jq -r '.[] | "  Operator Pod:   \(.metadata.namespace)/\(.metadata.name) | phase=\(.status.phase) | ready=\([.status.containerStatuses[]?.ready] | all)"'
     local op_name
-    op_name=$(printf "%s" "$op_pods" | jq -r '.items[0].metadata.name')
+    op_name=$(printf "%s" "$op_items" | jq -r '.[0].metadata.name')
+    local op_kubectl=(kubectl)
+    [ -n "$KUBE_CONTEXT" ] && op_kubectl+=(--context "$KUBE_CONTEXT")
+    op_kubectl+=(-n "$op_ns")
     local op_logs
-    op_logs=$("${KUBECTL[@]}" logs "$op_name" --tail=150 2>/dev/null || true)
+    op_logs=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${op_kubectl[@]}" logs --request-timeout=8s "$op_name" --tail=150 2>/dev/null || true)
     save_report "operator.log" "$op_logs"
     local op_errs
     op_errs=$(printf "%s\n" "$op_logs" | grep -iE 'error|fail|crash|recovery|bootstrap' | tail -n 6 || true)
     if [ -n "$op_errs" ]; then
-      log_warn "Recent Operator log highlights ($op_name):"
+      log_warn "Recent Operator log highlights (${op_ns}/${op_name}):"
       printf "%s\n" "$op_errs" | sed 's/^/    /'
     fi
   fi
@@ -469,10 +544,10 @@ phase4_galera_audit() {
       fi
     fi
 
-    # 2. Collect current + previous pxc container logs for both seqno & root-cause clues
+    # 2. Collect current + previous pxc container logs for both seqno & root-cause clues (bounded by timeout)
     local cur_log="" prev_log="" combined_log=""
-    cur_log=$("${KUBECTL[@]}" logs "$pod" -c pxc --tail=250 2>/dev/null || true)
-    prev_log=$("${KUBECTL[@]}" logs "$pod" -c pxc --previous --tail=250 2>/dev/null || true)
+    cur_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c pxc --tail=250 2>/dev/null || true)
+    prev_log=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" logs --request-timeout=8s "$pod" -c pxc --previous --tail=250 2>/dev/null || true)
     combined_log="${prev_log}
 ${cur_log}"
     save_report "${pod}-pxc.log" "$combined_log"
@@ -504,18 +579,33 @@ ${cur_log}"
 
     printf "  %-28s %-38s %-14s %-6s %s\n" "$pod" "${POD_UUIDS[$idx]}" "${POD_SEQNOS[$idx]}" "${POD_SAFE_BOOTSTRAP[$idx]}" "$source"
 
-    # If this pod is Ready, query live Galera status
-    local rpod
-    for rpod in "${READY_PXC_PODS[@]+"${READY_PXC_PODS[@]}"}"; do
-      if [ "$rpod" = "$pod" ]; then
-        local live_st
-        live_st=$("${KUBECTL[@]}" exec "$pod" -c pxc -- sh -c \
-          'mysql -Nse "SHOW STATUS WHERE Variable_name IN (\"wsrep_cluster_size\",\"wsrep_cluster_status\",\"wsrep_local_state_comment\",\"wsrep_ready\",\"wsrep_local_recv_queue\");"' 2>/dev/null || true)
-        if [ -n "$live_st" ]; then
-          printf "    ${C_GREEN}Live Galera:${C_RESET} %s\n" "$(printf "%s" "$live_st" | tr '\n' ' ' | tr '\t' '=')"
+    # If this pod is Ready, query live Galera status (strictly bounded by timeout + connect-timeout)
+    if is_pod_ready "$pod"; then
+      local live_st=""
+      local status_sql="SHOW STATUS WHERE Variable_name IN ('wsrep_cluster_size','wsrep_cluster_status','wsrep_local_state_comment','wsrep_ready','wsrep_local_recv_queue');"
+      local probe_cmd='
+        PW=""
+        if [ -r /etc/mysql/mysql-users-secret/root ]; then
+          PW=$(cat /etc/mysql/mysql-users-secret/root)
+        elif [ -r /etc/mysql/mysql-users-secret/clustercheck ]; then
+          PW=$(cat /etc/mysql/mysql-users-secret/clustercheck)
+          exec mysql --connect-timeout=3 -uclustercheck -p"$PW" -Nse "'"$status_sql"'"
+        elif [ -n "${MYSQL_ROOT_PASSWORD:-}" ]; then
+          PW="$MYSQL_ROOT_PASSWORD"
         fi
+        if [ -n "$PW" ]; then
+          exec mysql --connect-timeout=3 -uroot -p"$PW" -Nse "'"$status_sql"'"
+        else
+          exec mysql --connect-timeout=3 -Nse "'"$status_sql"'"
+        fi
+      '
+      live_st=$(run_with_timeout "$EXEC_TIMEOUT_SECS" "${KUBECTL[@]}" exec --request-timeout=8s "$pod" -c pxc -- sh -c "$probe_cmd" 2>/dev/null || true)
+      if [ -n "$live_st" ]; then
+        printf "    %bLive Galera:%b %s\n" "${C_GREEN}" "${C_RESET}" "$(printf "%s" "$live_st" | tr '\n' ' ' | tr '\t' '=')"
+      else
+        printf "    %bLive Galera:%b unavailable (timed out or auth restricted)\n" "${C_YELLOW}" "${C_RESET}"
       fi
-    done
+    fi
 
     idx=$((idx + 1))
   done
